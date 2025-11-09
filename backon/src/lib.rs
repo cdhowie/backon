@@ -92,6 +92,7 @@
 //! use anyhow::Result;
 //! use backon::ExponentialBuilder;
 //! use backon::Retryable;
+//! use core::future::ready;
 //! use core::time::Duration;
 //!
 //! async fn fetch() -> Result<String> {
@@ -106,11 +107,11 @@
 //!         // Sleep implementation, default to tokio::time::sleep if `tokio-sleep` has been enabled.
 //!         .sleep(tokio::time::sleep)
 //!         // When to retry
-//!         .when(|e| e.to_string() == "EOF")
+//!         .when(|e| ready(e.to_string() == "EOF"))
 //!         // Notify when retrying
-//!         .notify(|err: &anyhow::Error, dur: Duration| {
+//!         .notify(|err: &anyhow::Error, dur: Duration| ready({
 //!             println!("retrying {:?} after {:?}", err, dur);
-//!         })
+//!         }))
 //!         .await?;
 //!     println!("fetch succeeded: {}", content);
 //!

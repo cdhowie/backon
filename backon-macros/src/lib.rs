@@ -15,6 +15,7 @@
 //! # Usage
 //!
 //! ```
+//! use std::future::{ready, Ready};
 //! use std::time::Duration;
 //!
 //! use backon_macros::backon;
@@ -25,12 +26,13 @@
 //!     Fatal,
 //! }
 //!
-//! fn should_retry(err: &ExampleError) -> bool {
-//!     matches!(err, ExampleError::Temporary)
+//! fn should_retry(err: &ExampleError) -> Ready<bool> {
+//!     ready(matches!(err, ExampleError::Temporary))
 //! }
 //!
-//! fn log_retry(err: &ExampleError, dur: Duration) {
+//! fn log_retry(err: &ExampleError, dur: Duration) -> Ready<()> {
 //!     println!("retrying after {dur:?}: {err:?}");
+//!     ready(())
 //! }
 //!
 //! #[backon(

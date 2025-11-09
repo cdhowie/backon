@@ -1,4 +1,6 @@
 use core::future::Future;
+use core::future::Ready;
+use core::marker::PhantomPinned;
 use core::ops::ControlFlow;
 use core::pin::Pin;
 use core::task::Context;
@@ -10,10 +12,11 @@ use crate::Backoff;
 use crate::DefaultSleeper;
 use crate::Sleeper;
 use crate::backoff::BackoffBuilder;
+use crate::retry_core::Decide;
 use crate::retry_core::RetryConfig;
-use crate::retry_core::always_retry;
-use crate::retry_core::identity_adjust;
-use crate::retry_core::noop_notify;
+use crate::retry_core::always_retry_async;
+use crate::retry_core::identity_adjust_async;
+use crate::retry_core::noop_notify_async;
 use crate::sleep::MaybeSleeper;
 
 /// Retryable will add retry support for functions that produce futures with results.
@@ -74,13 +77,19 @@ pub struct Retry<
     Fut: Future<Output = Result<T, E>>,
     FutureFn: FnMut() -> Fut,
     SF: MaybeSleeper = DefaultSleeper,
-    RF = fn(&E) -> bool,
-    NF = fn(&E, Duration),
-    AF = fn(&E, Option<Duration>) -> Option<Duration>,
+    RFF = Ready<bool>,
+    NFF = Ready<()>,
+    AFF = Ready<Option<Duration>>,
+    RF = fn(&E) -> RFF,
+    NF = fn(&E, Duration) -> NFF,
+    AF = fn(&E, Option<Duration>) -> AFF,
 > {
     config: RetryConfig<B, SF, RF, NF, AF>,
     future_fn: FutureFn,
-    state: State<T, E, Fut, SF::Sleep>,
+    state: State<T, E, Fut, Decide<RF, RFF, NF, NFF, AF, AFF, E, B, SF>, SF::Sleep>,
+
+    // state can reference config, so this future cannot be Unpin.
+    _pin: PhantomPinned,
 }
 
 impl<B, T, E, Fut, FutureFn> Retry<B, T, E, Fut, FutureFn>
@@ -95,25 +104,30 @@ where
             config: RetryConfig::new(
                 backoff,
                 DefaultSleeper::default(),
-                always_retry::<E>,
-                noop_notify::<E>,
-                identity_adjust::<E>,
+                always_retry_async::<E>,
+                noop_notify_async::<E>,
+                identity_adjust_async::<E>,
             ),
             future_fn,
             state: State::Idle,
+            _pin: PhantomPinned,
         }
     }
 }
 
-impl<B, T, E, Fut, FutureFn, SF, RF, NF, AF> Retry<B, T, E, Fut, FutureFn, SF, RF, NF, AF>
+impl<B, T, E, Fut, FutureFn, SF, RFF, NFF, AFF, RF, NF, AF>
+    Retry<B, T, E, Fut, FutureFn, SF, RFF, NFF, AFF, RF, NF, AF>
 where
     B: Backoff,
     Fut: Future<Output = Result<T, E>>,
     FutureFn: FnMut() -> Fut,
     SF: MaybeSleeper,
-    RF: FnMut(&E) -> bool,
-    NF: FnMut(&E, Duration),
-    AF: FnMut(&E, Option<Duration>) -> Option<Duration>,
+    RF: FnMut(&E) -> RFF,
+    RFF: Future<Output = bool>,
+    NF: FnMut(&E, Duration) -> NFF,
+    NFF: Future<Output = ()>,
+    AF: FnMut(&E, Option<Duration>) -> AFF,
+    AFF: Future<Output = Option<Duration>>,
 {
     /// Set the sleeper for retrying.
     ///
@@ -146,11 +160,15 @@ where
     ///     Ok(())
     /// }
     /// ```
-    pub fn sleep<SN: Sleeper>(self, sleep_fn: SN) -> Retry<B, T, E, Fut, FutureFn, SN, RF, NF, AF> {
+    pub fn sleep<SN: Sleeper>(
+        self,
+        sleep_fn: SN,
+    ) -> Retry<B, T, E, Fut, FutureFn, SN, RFF, NFF, AFF, RF, NF, AF> {
         Retry {
             config: self.config.with_sleep(sleep_fn),
             future_fn: self.future_fn,
             state: State::Idle,
+            _pin: PhantomPinned,
         }
     }
 
@@ -161,6 +179,8 @@ where
     /// # Examples
     ///
     /// ```no_run
+    /// use core::future::ready;
+    ///
     /// use anyhow::Result;
     /// use backon::ExponentialBuilder;
     /// use backon::Retryable;
@@ -176,21 +196,26 @@ where
     /// async fn main() -> Result<()> {
     ///     let content = fetch
     ///         .retry(ExponentialBuilder::default())
-    ///         .when(|e| e.to_string() == "EOF")
+    ///         .when(|e| ready(e.to_string() == "EOF"))
     ///         .await?;
     ///     println!("fetch succeeded: {}", content);
     ///
     ///     Ok(())
     /// }
     /// ```
-    pub fn when<RN: FnMut(&E) -> bool>(
+    pub fn when<RN, RNF>(
         self,
         retryable: RN,
-    ) -> Retry<B, T, E, Fut, FutureFn, SF, RN, NF, AF> {
+    ) -> Retry<B, T, E, Fut, FutureFn, SF, RNF, NFF, AFF, RN, NF, AF>
+    where
+        RN: FnMut(&E) -> RNF,
+        RNF: Future<Output = bool>,
+    {
         Retry {
             config: self.config.with_retryable(retryable),
             future_fn: self.future_fn,
-            state: self.state,
+            state: State::Idle,
+            _pin: PhantomPinned,
         }
     }
 
@@ -203,6 +228,7 @@ where
     /// # Examples
     ///
     /// ```no_run
+    /// use core::future::ready;
     /// use core::time::Duration;
     ///
     /// use anyhow::Result;
@@ -220,23 +246,28 @@ where
     /// async fn main() -> Result<()> {
     ///     let content = fetch
     ///         .retry(ExponentialBuilder::default())
-    ///         .notify(|err: &anyhow::Error, dur: Duration| {
+    ///         .notify(|err: &anyhow::Error, dur: Duration| ready({
     ///             println!("retrying error {:?} with sleeping {:?}", err, dur);
-    ///         })
+    ///         }))
     ///         .await?;
     ///     println!("fetch succeeded: {}", content);
     ///
     ///     Ok(())
     /// }
     /// ```
-    pub fn notify<NN: FnMut(&E, Duration)>(
+    pub fn notify<NN, NNF>(
         self,
         notify: NN,
-    ) -> Retry<B, T, E, Fut, FutureFn, SF, RF, NN, AF> {
+    ) -> Retry<B, T, E, Fut, FutureFn, SF, RFF, NNF, AFF, RF, NN, AF>
+    where
+        NN: FnMut(&E, Duration) -> NNF,
+        NNF: Future<Output = ()>,
+    {
         Retry {
             config: self.config.with_notify(notify),
             future_fn: self.future_fn,
-            state: self.state,
+            state: State::Idle,
+            _pin: PhantomPinned,
         }
     }
 
@@ -253,6 +284,7 @@ where
     /// # Examples
     ///
     /// ```no_run
+    /// use core::future::ready;
     /// use core::time::Duration;
     /// use std::error::Error;
     /// use std::fmt::Display;
@@ -292,7 +324,7 @@ where
     /// async fn main() -> Result<()> {
     ///     let content = fetch
     ///         .retry(ExponentialBuilder::default())
-    ///         .adjust(|err, dur| {
+    ///         .adjust(|err, dur| ready({
     ///             match err.downcast_ref::<HttpError>() {
     ///                 Some(v) => {
     ///                     if let Some(retry_after) = v.headers.get("Retry-After") {
@@ -306,44 +338,55 @@ where
     ///                 }
     ///                 None => dur,
     ///             }
-    ///         })
+    ///         }))
     ///         .await?;
     ///     println!("fetch succeeded: {}", content);
     ///
     ///     Ok(())
     /// }
     /// ```
-    pub fn adjust<NAF: FnMut(&E, Option<Duration>) -> Option<Duration>>(
+    pub fn adjust<NAF, NAFF>(
         self,
         adjust: NAF,
-    ) -> Retry<B, T, E, Fut, FutureFn, SF, RF, NF, NAF> {
+    ) -> Retry<B, T, E, Fut, FutureFn, SF, RFF, NFF, NAFF, RF, NF, NAF>
+    where
+        NAF: FnMut(&E, Option<Duration>) -> NAFF,
+        NAFF: Future<Output = Option<Duration>>,
+    {
         Retry {
             config: self.config.with_adjust(adjust),
             future_fn: self.future_fn,
-            state: self.state,
+            state: State::Idle,
+            _pin: PhantomPinned,
         }
     }
 }
 
 /// State maintains internal state of retry.
 #[derive(Default)]
-enum State<T, E, Fut: Future<Output = Result<T, E>>, SleepFut: Future> {
+enum State<T, E, Fut: Future<Output = Result<T, E>>, DecideFut, SleepFut: Future> {
     #[default]
     Idle,
     Polling(Fut),
+    // The DecideFut has a pointer to the E; mark with PhantomPinned so this
+    // enum cannot be Unpin.
+    Deciding(E, Option<DecideFut>, PhantomPinned),
     Sleeping(SleepFut),
 }
 
-impl<B, T, E, Fut, FutureFn, SF, RF, NF, AF> Future
-    for Retry<B, T, E, Fut, FutureFn, SF, RF, NF, AF>
+impl<B, T, E, Fut, FutureFn, SF, RFF, NFF, AFF, RF, NF, AF> Future
+    for Retry<B, T, E, Fut, FutureFn, SF, RFF, NFF, AFF, RF, NF, AF>
 where
     B: Backoff,
     Fut: Future<Output = Result<T, E>>,
     FutureFn: FnMut() -> Fut,
     SF: Sleeper,
-    RF: FnMut(&E) -> bool,
-    NF: FnMut(&E, Duration),
-    AF: FnMut(&E, Option<Duration>) -> Option<Duration>,
+    RF: FnMut(&E) -> RFF,
+    RFF: Future<Output = bool>,
+    NF: FnMut(&E, Duration) -> NFF,
+    NFF: Future<Output = ()>,
+    AF: FnMut(&E, Option<Duration>) -> AFF,
+    AFF: Future<Output = Option<Duration>>,
 {
     type Output = Result<T, E>;
 
@@ -370,13 +413,47 @@ where
 
                     match ready!(fut.as_mut().poll(cx)) {
                         Ok(v) => return Poll::Ready(Ok(v)),
-                        Err(err) => match this.config.decide(&err) {
-                            ControlFlow::Continue(dur) => {
-                                this.state = State::Sleeping(this.config.sleep.sleep(dur));
-                                continue;
-                            }
-                            ControlFlow::Break(_) => return Poll::Ready(Err(err)),
-                        },
+                        Err(err) => {
+                            // This dance is a bit awkward, but we need to put
+                            // the error where it will live first so we can get
+                            // a stable pointer to it before we create the
+                            // Decide future.
+                            this.state = State::Deciding(err, None, PhantomPinned);
+
+                            match &mut this.state {
+                                State::Deciding(err, fut, _) => {
+                                    // SAFETY: this.config and err both exist in
+                                    // a pinned value.
+                                    *fut = Some(unsafe {
+                                        RetryConfig::decide_async(&mut this.config, err)
+                                    });
+                                }
+
+                                _ => unreachable!(),
+                            };
+
+                            continue;
+                        }
+                    }
+                }
+                State::Deciding(_, fut, _) => {
+                    let mut fut = unsafe { Pin::new_unchecked(fut.as_mut().unwrap()) };
+
+                    match ready!(fut.as_mut().poll(cx)) {
+                        ControlFlow::Continue(dur) => {
+                            this.state = State::Sleeping(this.config.sleep.sleep(dur));
+                            continue;
+                        }
+                        ControlFlow::Break(_) => {
+                            // We need to take ownership of the error to return
+                            // it.
+
+                            let State::Deciding(err, _, _) = std::mem::take(&mut this.state) else {
+                                unreachable!()
+                            };
+
+                            return Poll::Ready(Err(err));
+                        }
                     }
                 }
                 State::Sleeping(sl) => {
@@ -403,6 +480,7 @@ mod default_sleeper_tests {
     use alloc::string::ToString;
     use alloc::vec;
     use alloc::vec::Vec;
+    use core::future::ready;
     use core::time::Duration;
 
     use tokio::sync::Mutex;
@@ -442,7 +520,7 @@ mod default_sleeper_tests {
         let result = f
             .retry(backoff)
             // Only retry If error message is `retryable`
-            .when(|e| e.to_string() == "retryable")
+            .when(|e| ready(e.to_string() == "retryable"))
             .await;
 
         assert!(result.is_err());
@@ -466,7 +544,7 @@ mod default_sleeper_tests {
         let result = f
             .retry(backoff)
             // Only retry If error message is `retryable`
-            .when(|e| e.to_string() == "retryable")
+            .when(|e| ready(e.to_string() == "retryable"))
             .await;
 
         assert!(result.is_err());
@@ -486,11 +564,11 @@ mod default_sleeper_tests {
         let result = f
             .retry(backoff)
             // Only retry If error message is `retryable`
-            .when(|e| e.to_string() == "retryable")
+            .when(|e| ready(e.to_string() == "retryable"))
             .adjust(|_, dur| {
                 let mut x = error_times.lock().unwrap();
                 *x += 1;
-                dur
+                ready(dur)
             })
             .await;
 
@@ -513,10 +591,11 @@ mod default_sleeper_tests {
             .retry(backoff)
             .when(|_| {
                 calls_retryable.push(());
-                true
+                ready(true)
             })
             .notify(|_, _| {
                 calls_notify.push(());
+                ready(())
             })
             .await;
 

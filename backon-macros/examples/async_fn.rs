@@ -1,10 +1,12 @@
+use std::future::{Ready, ready};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use backon_macros::backon;
 
-fn log_retry(err: &FetchError, dur: Duration) {
+fn log_retry(err: &FetchError, dur: Duration) -> Ready<()> {
     println!("retrying after {dur:?}: {err:?}");
+    ready(())
 }
 
 #[derive(Debug)]
@@ -13,8 +15,8 @@ struct FetchError {
 }
 
 impl FetchError {
-    fn retryable(err: &Self) -> bool {
-        err.retryable
+    fn retryable(err: &Self) -> Ready<bool> {
+        ready(err.retryable)
     }
 }
 

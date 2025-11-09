@@ -1,10 +1,12 @@
+use std::future::{Ready, ready};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use backon_macros::backon;
 
-fn log_retry(err: &FetchError, dur: Duration) {
+fn log_retry(err: &FetchError, dur: Duration) -> Ready<()> {
     println!("client retrying after {dur:?}: {err:?}");
+    ready(())
 }
 
 #[derive(Debug)]
@@ -13,8 +15,8 @@ enum FetchError {
 }
 
 impl FetchError {
-    fn retryable(err: &Self) -> bool {
-        matches!(err, FetchError::Busy)
+    fn retryable(err: &Self) -> Ready<bool> {
+        ready(matches!(err, FetchError::Busy))
     }
 }
 
